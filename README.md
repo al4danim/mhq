@@ -28,10 +28,20 @@ mhq is the tool you want when you ssh into a box and need to switch nodes from a
 ### Pre-built binary
 
 ```bash
-# macOS / Linux
-curl -L https://github.com/al4danim/mhq/releases/latest/download/mhq-$(uname -s)-$(uname -m).tar.gz | tar xz
+# macOS (Apple Silicon)
+curl -L https://github.com/al4danim/mhq/releases/latest/download/mhq-aarch64-apple-darwin.tar.gz | tar xz
+
+# Linux x86_64 (musl, also works on Alpine/Debian/Ubuntu)
+curl -L https://github.com/al4danim/mhq/releases/latest/download/mhq-x86_64-unknown-linux-musl.tar.gz | tar xz
+
+# Linux ARM64
+curl -L https://github.com/al4danim/mhq/releases/latest/download/mhq-aarch64-unknown-linux-musl.tar.gz | tar xz
+
+# then
 mv mhq ~/.local/bin/
 ```
+
+> macOS Intel (x86_64) is not shipped — Apple has been arm64-only since 2020. Build from source if needed.
 
 ### From source
 
