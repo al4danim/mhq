@@ -1,6 +1,7 @@
 use crate::error::{MhqError, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -35,6 +36,50 @@ struct MihomoConfigsResponse {
     #[serde(rename = "mixed-port")]
     mixed_port: Option<u16>,
     port: Option<u16>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct RuleEntry {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub payload: String,
+    pub proxy: String,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct RulesResponse {
+    pub rules: Vec<RuleEntry>,
+}
+
+#[derive(Deserialize, Debug, Clone, Default)]
+#[allow(dead_code)] // upload/download surfaced via JSON but not in default print yet
+pub struct SubscriptionInfo {
+    #[serde(rename = "Total", default)]
+    pub total: u64,
+    #[serde(rename = "Upload", default)]
+    pub upload: u64,
+    #[serde(rename = "Download", default)]
+    pub download: u64,
+    #[serde(rename = "Expire", default)]
+    pub expire: u64, // unix timestamp
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct ProviderInfo {
+    pub name: String,
+    #[serde(rename = "vehicleType")]
+    pub vehicle_type: String, // "HTTP" / "File" / "Compatible"
+    #[serde(default)]
+    pub proxies: Vec<serde_json::Value>,
+    #[serde(rename = "subscriptionInfo", default)]
+    pub subscription_info: Option<SubscriptionInfo>,
+    #[serde(rename = "updatedAt", default)]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+pub struct ProvidersResponse {
+    pub providers: HashMap<String, ProviderInfo>,
 }
 
 impl MihomoClient {
@@ -105,6 +150,35 @@ impl MihomoClient {
             .ok_or_else(|| MhqError::Config("mihomo has no mixed-port or port".into()))?;
         let _ = self.proxy_port.set(port);
         Ok(port)
+    }
+
+    /// Fetch all currently active rules from mihomo.
+    pub fn get_rules(&self) -> Result<RulesResponse> {
+        Ok(self.request("GET", "/rules").call()?.into_json()?)
+    }
+
+    /// List all proxy-providers and their state (HTTP-pulled subscriptions
+    /// have `vehicleType=HTTP` plus `subscriptionInfo` and `updatedAt`).
+    pub fn list_providers(&self) -> Result<ProvidersResponse> {
+        Ok(self.request("GET", "/providers/proxies").call()?.into_json()?)
+    }
+
+    /// Trigger refresh of a single proxy-provider (HTTP type). Returns immediately;
+    /// mihomo fetches the URL asynchronously.
+    pub fn update_provider(&self, name: &str) -> Result<()> {
+        let path = format!("/providers/proxies/{}", pct_encode(name));
+        self.request("PUT", &path).call()?;
+        Ok(())
+    }
+
+    /// Tell mihomo to reload config from disk. `path` is the absolute path to
+    /// the mihomo config.yaml. Mihomo will re-read and re-parse it.
+    pub fn reload_config(&self, path: &Path) -> Result<()> {
+        let body = serde_json::json!({
+            "path": path.to_string_lossy().to_string(),
+        });
+        self.request("PUT", "/configs?force=true").send_json(body)?;
+        Ok(())
     }
 
     /// Fetch outbound IP by sending an HTTP request through mihomo's proxy port.

@@ -17,6 +17,12 @@ pub enum MhqError {
     #[error("switch failed: {0}")]
     SwitchFailed(String),
 
+    #[error("cache error: {0}")]
+    Cache(String),
+
+    #[error("rule/config edit failed: {0}")]
+    Override(String),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -33,7 +39,8 @@ pub enum MhqError {
 pub type Result<T> = std::result::Result<T, MhqError>;
 
 impl MhqError {
-    /// Exit code mapping: 0=ok, 1=generic, 2=config/auth, 3=no matching nodes.
+    /// Exit code mapping: 0=ok, 1=generic, 2=config/auth, 3=no matching nodes,
+    /// 4=cache invalid / picker out of range.
     pub fn exit_code(&self) -> i32 {
         match self {
             MhqError::Auth
@@ -42,6 +49,8 @@ impl MhqError {
             | MhqError::TomlDe(_)
             | MhqError::Yaml(_) => 2,
             MhqError::NoNodesFound(_) => 3,
+            MhqError::Cache(_) => 4,
+            MhqError::Override(_) => 5,
             _ => 1,
         }
     }

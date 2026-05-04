@@ -1,6 +1,6 @@
 [package]
 name = "mhq"
-version = "0.1.0"
+version = "0.2.0-beta.3"
 edition = "2024"
 authors = ["al4danim <al4danim@gmail.com>"]
 description = "Shell-friendly mihomo CLI: one-line region switching (mhq sg / hk / jp / us)"

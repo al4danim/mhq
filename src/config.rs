@@ -1,5 +1,6 @@
 use crate::error::{MhqError, Result};
-use serde::Deserialize;
+use crate::subscription::SubscriptionMeta;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -13,16 +14,22 @@ pub struct Config {
     pub default_group: Option<String>,
     pub mihomo_config_path: Option<PathBuf>,
     pub regions: HashMap<String, Vec<String>>,
+    pub rule_aliases: HashMap<String, String>,
+    pub subscription: SubscriptionMeta,
 }
 
-#[derive(Deserialize, Default)]
-struct ConfigFile {
-    api: Option<String>,
-    secret: Option<String>,
-    default_group: Option<String>,
-    mihomo_config_path: Option<PathBuf>,
-    #[serde(default)]
-    regions: HashMap<String, Vec<String>>,
+#[derive(Serialize, Deserialize, Default, Debug)]
+pub struct ConfigFile {
+    pub api: Option<String>,
+    pub secret: Option<String>,
+    pub default_group: Option<String>,
+    pub mihomo_config_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub regions: HashMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub rule_aliases: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<SubscriptionMeta>,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +52,8 @@ impl Config {
             default_group: None,
             mihomo_config_path: None,
             regions: HashMap::new(),
+            rule_aliases: HashMap::new(),
+            subscription: SubscriptionMeta::default(),
         };
 
         // Layer: auto-detect mihomosh config (lowest precedence beyond defaults).
@@ -82,6 +91,12 @@ impl Config {
                 }
                 if !f.regions.is_empty() {
                     cfg.regions = f.regions;
+                }
+                if !f.rule_aliases.is_empty() {
+                    cfg.rule_aliases = f.rule_aliases;
+                }
+                if let Some(s) = f.subscription {
+                    cfg.subscription = s;
                 }
             }
         }
@@ -148,6 +163,44 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 pub fn mhq_config_path() -> Option<PathBuf> {
+    mhq_config_dir().map(|d| d.join("config.toml"))
+}
+
+/// `~/.config/mhq/custom-rules.yaml` (or %APPDATA%\mhq\... on Windows).
+/// User's custom rules — survives subscription refresh via override::inject_into_config.
+pub fn mhq_custom_rules_path() -> Option<PathBuf> {
+    mhq_config_dir().map(|d| d.join("custom-rules.yaml"))
+}
+
+/// Update the `[subscription]` table of `~/.config/mhq/config.toml` in-place.
+/// Reads the current file (or starts from defaults), updates the subscription
+/// section, writes atomically. Other sections are preserved.
+pub fn save_subscription_meta(meta: &SubscriptionMeta) -> Result<()> {
+    let path = mhq_config_path()
+        .ok_or_else(|| MhqError::Config("could not determine config.toml path".into()))?;
+
+    let mut f: ConfigFile = if path.exists() {
+        let text = fs::read_to_string(&path)?;
+        toml::from_str(&text).unwrap_or_default()
+    } else {
+        ConfigFile::default()
+    };
+
+    f.subscription = Some(meta.clone());
+
+    let body = toml::to_string_pretty(&f)
+        .map_err(|e| MhqError::Config(format!("toml serialize failed: {}", e)))?;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("toml.mhqtmp");
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn mhq_config_dir() -> Option<PathBuf> {
     // mhq uses XDG-style config on all platforms (~/.config/mhq/) for consistency.
     let base = if cfg!(target_os = "windows") {
         env::var("APPDATA").ok().map(PathBuf::from)?
@@ -157,7 +210,14 @@ pub fn mhq_config_path() -> Option<PathBuf> {
             .map(PathBuf::from)
             .unwrap_or_else(|| home_dir().unwrap_or_default().join(".config"))
     };
-    Some(base.join("mhq").join("config.toml"))
+    Some(base.join("mhq"))
+}
+
+/// Resolve mihomo config.yaml path: explicit `mihomo_config_path` > auto-detect.
+pub fn resolve_mihomo_config_path(cfg: &Config) -> Option<PathBuf> {
+    cfg.mihomo_config_path
+        .clone()
+        .or_else(find_mihomo_config)
 }
 
 fn mihomosh_config_path() -> Option<PathBuf> {
@@ -177,7 +237,7 @@ fn mihomosh_config_path() -> Option<PathBuf> {
     )
 }
 
-fn find_mihomo_config() -> Option<PathBuf> {
+pub fn find_mihomo_config() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = vec![];
     if cfg!(target_os = "macos") {
         candidates.push("/opt/homebrew/etc/mihomo/config.yaml".into());
