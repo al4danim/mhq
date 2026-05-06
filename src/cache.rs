@@ -20,6 +20,8 @@ pub struct CachedEntry {
 pub struct CachedList {
     pub timestamp: u64, // unix epoch seconds
     pub group: String,
+    #[serde(default)]
+    pub region_abbr: Option<String>,
     pub filter: Option<String>,
     pub results: Vec<CachedEntry>,
 }
@@ -47,7 +49,12 @@ pub fn cache_path() -> Option<PathBuf> {
 }
 
 /// Build a CachedList from latency test results. Index starts at 1 (user-facing).
-pub fn build(group: &str, filter: Option<&str>, results: &[DelayResult]) -> CachedList {
+pub fn build(
+    group: &str,
+    region_abbr: Option<&str>,
+    filter: Option<&str>,
+    results: &[DelayResult],
+) -> CachedList {
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -56,6 +63,7 @@ pub fn build(group: &str, filter: Option<&str>, results: &[DelayResult]) -> Cach
     CachedList {
         timestamp,
         group: group.to_string(),
+        region_abbr: region_abbr.map(|s| s.to_string()),
         filter: filter.map(|s| s.to_string()),
         results: results
             .iter()
@@ -131,7 +139,7 @@ mod tests {
             DelayResult { node: "a".into(), delay: Some(100) },
             DelayResult { node: "b".into(), delay: Some(200) },
         ];
-        let cached = build("g", None, &results);
+        let cached = build("g", None, None, &results);
         assert_eq!(cached.results[0].index, 1);
         assert_eq!(cached.results[1].index, 2);
     }
@@ -142,9 +150,16 @@ mod tests {
             DelayResult { node: "fast".into(), delay: Some(50) },
             DelayResult { node: "slow".into(), delay: Some(500) },
         ];
-        let cached = build("g", None, &results);
+        let cached = build("g", None, None, &results);
         assert_eq!(cached.results[0].node, "fast");
         assert_eq!(cached.results[1].node, "slow");
+    }
+
+    #[test]
+    fn build_stores_region_abbr() {
+        let results = vec![DelayResult { node: "x".into(), delay: None }];
+        let cached = build("g", Some("sg"), None, &results);
+        assert_eq!(cached.region_abbr.as_deref(), Some("sg"));
     }
 
     #[test]

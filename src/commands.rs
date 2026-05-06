@@ -1,14 +1,13 @@
-use crate::api::MihomoClient;
+use crate::api::{MihomoClient, ProxyInfo};
 use crate::cache;
 use crate::cli::{RuleAction, SubAction};
-use crate::config::{
-    Config, DEFAULT_TEMPLATE, mhq_config_path, save_subscription_meta,
-};
+use crate::config::{Config, save_subscription_meta};
 use crate::error::{MhqError, Result};
 use crate::overrides::{self, CustomRule, ProviderEntry};
 use crate::proxy::DelayResult;
 use crate::subscription;
 use crate::{output, proxy, region};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,7 +17,7 @@ pub fn default_action(client: &MihomoClient, cfg: &mut Config, json: bool) -> Re
     Ok(())
 }
 
-pub fn now(client: &MihomoClient, cfg: &mut Config, json: bool) -> Result<()> {
+fn now(client: &MihomoClient, cfg: &mut Config, json: bool) -> Result<()> {
     let group = cfg.resolve_default_group()?;
     let info = client.get_proxy(&group)?;
     let node = info.now.unwrap_or_else(|| "-".to_string());
@@ -26,202 +25,100 @@ pub fn now(client: &MihomoClient, cfg: &mut Config, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn ip(client: &MihomoClient, json: bool) -> Result<()> {
+fn ip(client: &MihomoClient, json: bool) -> Result<()> {
     let addr = client.get_outbound_ip()?;
     output::print_ip(&addr, json);
     Ok(())
 }
 
-pub fn groups(client: &MihomoClient, json: bool) -> Result<()> {
-    let resp = client.get_proxies()?;
-    output::print_groups(&resp, json);
-    Ok(())
-}
-
-pub fn test(
-    client: &MihomoClient,
-    cfg: &mut Config,
-    top: usize,
-    filter: Option<&str>,
-    json: bool,
-) -> Result<()> {
-    let group = cfg.resolve_default_group()?;
-    let mut results = proxy::test_group(client, &group)?;
-
-    if let Some(f) = filter {
-        results.retain(|r| r.node.contains(f));
-        if results.is_empty() {
-            return Err(MhqError::NoNodesFound(format!(
-                "no nodes in group '{}' match filter '{}'",
-                group, f
-            )));
-        }
-    }
-
-    let limited: Vec<DelayResult> = results.iter().take(top).cloned().collect();
-
-    // Cache for `mhq pick N`.
-    let cached = cache::build(&group, filter, &limited);
-    cache::save(&cached)?;
-
-    output::print_test(&limited, top, json);
-    Ok(())
-}
-
-pub fn switch(client: &MihomoClient, cfg: &mut Config, node: &str, json: bool) -> Result<()> {
-    let group = cfg.resolve_default_group()?;
-    client.put_proxy(&group, node)?;
-    let after = client.get_proxy(&group)?;
-    if after.now.as_deref() != Some(node) {
-        return Err(MhqError::SwitchFailed(format!(
-            "after PUT, now={:?} != '{}'",
-            after.now, node
-        )));
-    }
-    output::print_now(&group, node, json);
-    Ok(())
-}
-
-pub fn region_keyword(
-    client: &MihomoClient,
-    cfg: &mut Config,
-    keyword: &str,
-    json: bool,
-) -> Result<()> {
-    let keywords = vec![keyword.to_string()];
-    switch_region_with(client, cfg, &keywords, json)
-}
-
-/// Dispatch `mhq <REGION> [extra args]` to the right mode:
-/// - no args         → switch to fastest (v0.1 behavior)
-/// - `--list`        → list candidates with index, write cache
-/// - `--list --filter S` → list only nodes whose name contains S
-/// - `<N>`           → switch to cached entry N (must run --list or test first)
-///
-/// Global flags `--json` / `--no-color` are also accepted here even though
-/// they're declared as `global` in clap — clap's `external_subcommand` swallows
-/// everything after the region abbr, so we re-parse them locally.
-/// Flags requiring a value (`--api/--secret/--group`) must appear *before* the
-/// region abbr; specifying them after is rejected with a clear error.
-pub fn region_dispatch(
+pub fn region(
     client: &MihomoClient,
     cfg: &mut Config,
     abbr: &str,
-    rest: &[String],
+    index: Option<usize>,
+    test: bool,
+    filter: Option<&str>,
     json: bool,
 ) -> Result<()> {
     let keywords = region::resolve(abbr, &cfg.regions).ok_or_else(|| {
         MhqError::Config(format!(
-            "unknown command or region: '{}'. \
-             Built-in regions: sg/hk/jp/us/tw/kr/de/uk/au/ru/fr/nl/ca/tr/in/vn/th/my/ph/mo. \
+            "unknown region '{}'. \
+             Built-in: sg/hk/jp/us/tw/kr/de/uk/au/ru/fr/nl/ca/tr/in/vn/th/my/ph/mo. \
              Or define under [regions] in ~/.config/mhq/config.toml.",
             abbr
         ))
     })?;
 
-    let parsed = parse_region_args(rest)?;
-    let json = json || parsed.json_override;
-
-    match parsed.mode {
-        RegionMode::Fastest => switch_region_with(client, cfg, &keywords, json),
-        RegionMode::List { filter } => {
-            region_list(client, cfg, &keywords, filter.as_deref(), json)
-        }
-        RegionMode::Pick(n) => region_pick(client, cfg, n, json),
+    if let Some(n) = index {
+        return region_pick(client, cfg, abbr, n, json);
     }
+    region_list(client, cfg, abbr, &keywords, filter, test, json)
 }
 
-#[derive(Debug)]
-enum RegionMode {
-    Fastest,
-    List { filter: Option<String> },
-    Pick(usize),
+/// DFS expand `root` group to all leaf node names, in subscription order.
+/// A node is a group if its `all` list is non-empty; everything else is a leaf.
+/// `visited_groups` prevents infinite loops when groups reference each other.
+/// DFS preserves subscription order: each sub-group's nodes appear in full
+/// before moving to the next sibling in the parent group.
+pub fn expand_to_leaves(all_proxies: &HashMap<String, ProxyInfo>, root: &str) -> Vec<String> {
+    let mut leaves: Vec<String> = Vec::new();
+    let mut seen_leaves: HashSet<String> = HashSet::new();
+    let mut visited_groups: HashSet<String> = HashSet::new();
+    visited_groups.insert(root.to_string());
+    expand_group(all_proxies, root, &mut leaves, &mut seen_leaves, &mut visited_groups);
+    leaves
 }
 
-#[derive(Debug)]
-struct ParsedRegionArgs {
-    mode: RegionMode,
-    json_override: bool,
-}
-
-fn parse_region_args(args: &[String]) -> Result<ParsedRegionArgs> {
-    let mut iter = args.iter().peekable();
-    let mut list_mode = false;
-    let mut filter: Option<String> = None;
-    let mut pick_index: Option<usize> = None;
-    let mut json_override = false;
-
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--list" | "-l" => list_mode = true,
-            "--filter" | "-f" => {
-                let v = iter.next().cloned().ok_or_else(|| {
-                    MhqError::Config("--filter requires a value (e.g. --filter 万兆)".into())
-                })?;
-                filter = Some(v);
-            }
-            // Global flags re-parsed here (clap's external_subcommand swallows them).
-            "--json" => json_override = true,
-            "--no-color" => colored::control::set_override(false),
-            // Value-bearing global flags must precede the region abbr.
-            "--api" | "--secret" | "--group" | "-g" => {
-                return Err(MhqError::Config(format!(
-                    "global flag '{}' must appear before the region abbr (e.g. `mhq {} <val> sg ...`)",
-                    arg, arg
-                )));
-            }
-            other => match other.parse::<usize>() {
-                Ok(0) => {
-                    return Err(MhqError::Config(
-                        "pick index must be 1-based, got 0".into(),
-                    ));
-                }
-                Ok(n) => pick_index = Some(n),
-                Err(_) => {
-                    return Err(MhqError::Config(format!(
-                        "unexpected argument '{}'; use --list / --filter / <N>",
-                        other
-                    )));
-                }
-            },
-        }
-    }
-
-    let mode = if let Some(n) = pick_index {
-        if list_mode || filter.is_some() {
-            return Err(MhqError::Config(
-                "cannot combine pick <N> with --list/--filter".into(),
-            ));
-        }
-        RegionMode::Pick(n)
-    } else if list_mode {
-        RegionMode::List { filter }
-    } else if filter.is_some() {
-        return Err(MhqError::Config(
-            "--filter requires --list (or use `mhq test --filter <S>`)".into(),
-        ));
-    } else {
-        RegionMode::Fastest
+fn expand_group(
+    all_proxies: &HashMap<String, ProxyInfo>,
+    group: &str,
+    leaves: &mut Vec<String>,
+    seen_leaves: &mut HashSet<String>,
+    visited_groups: &mut HashSet<String>,
+) {
+    let members = match all_proxies.get(group).and_then(|g| g.all.as_ref()) {
+        Some(m) => m.clone(),
+        None => return,
     };
-
-    Ok(ParsedRegionArgs { mode, json_override })
+    for name in members {
+        let is_group = all_proxies
+            .get(&name)
+            .and_then(|p| p.all.as_ref())
+            .map_or(false, |v| !v.is_empty());
+        if is_group {
+            if visited_groups.insert(name.clone()) {
+                expand_group(all_proxies, &name, leaves, seen_leaves, visited_groups);
+            }
+        } else if seen_leaves.insert(name.clone()) {
+            leaves.push(name);
+        }
+    }
 }
 
 fn region_list(
     client: &MihomoClient,
     cfg: &mut Config,
+    abbr: &str,
     keywords: &[String],
     filter: Option<&str>,
+    with_test: bool,
     json: bool,
 ) -> Result<()> {
     let group = cfg.resolve_default_group()?;
-    let group_info = client.get_proxy(&group)?;
-    let members = group_info
-        .all
+    let all_proxies = client.list_all_proxies()?;
+
+    // Validate that the default group exists and has members.
+    all_proxies
+        .get(&group)
+        .and_then(|g| g.all.as_ref())
+        .filter(|v| !v.is_empty())
         .ok_or_else(|| MhqError::Config(format!("group '{}' has no members", group)))?;
 
+    // Recursively expand all sub-groups to leaf nodes, preserving order.
+    let leaves = expand_to_leaves(&all_proxies, &group);
+
     // Region keyword filter (any-match).
-    let mut candidates: Vec<String> = members
+    let mut candidates: Vec<String> = leaves
         .into_iter()
         .filter(|n| keywords.iter().any(|kw| n.contains(kw)))
         .collect();
@@ -240,15 +137,24 @@ fn region_list(
         )));
     }
 
-    let mut results = proxy::test_nodes(client, &candidates);
-    results.sort_by(|a, b| match (a.delay, b.delay) {
-        (Some(x), Some(y)) => x.cmp(&y),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
+    let results: Vec<DelayResult> = if with_test {
+        let mut r = proxy::test_nodes(client, &candidates);
+        r.sort_by(|a, b| match (a.delay, b.delay) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        });
+        r
+    } else {
+        // Preserve subscription order, no latency probe.
+        candidates
+            .into_iter()
+            .map(|node| DelayResult { node, delay: None })
+            .collect()
+    };
 
-    let cached = cache::build(&group, filter, &results);
+    let cached = cache::build(&group, Some(abbr), filter, &results);
     cache::save(&cached)?;
     output::print_list(&cached, json);
     Ok(())
@@ -257,21 +163,25 @@ fn region_list(
 fn region_pick(
     client: &MihomoClient,
     cfg: &mut Config,
+    abbr: &str,
     index: usize,
     json: bool,
 ) -> Result<()> {
-    pick(client, cfg, index, json)
-}
-
-/// Switch to the Nth entry from the cached list. Validates group match.
-pub fn pick(client: &MihomoClient, cfg: &mut Config, index: usize, json: bool) -> Result<()> {
     let cached = cache::load()?;
     let current_group = cfg.resolve_default_group()?;
 
     if cached.group != current_group {
         return Err(MhqError::Cache(format!(
-            "cache was for group '{}', current is '{}'; re-run --list",
-            cached.group, current_group
+            "cache was for group '{}', current is '{}'; re-run `mhq region {}`",
+            cached.group, current_group, abbr
+        )));
+    }
+
+    if cached.region_abbr.as_deref() != Some(abbr) {
+        let prev = cached.region_abbr.as_deref().unwrap_or("(unknown)");
+        return Err(MhqError::Cache(format!(
+            "cache was for region '{}', request is '{}'; re-run `mhq region {}`",
+            prev, abbr, abbr
         )));
     }
 
@@ -286,13 +196,6 @@ pub fn pick(client: &MihomoClient, cfg: &mut Config, index: usize, json: bool) -
         ))
     })?;
 
-    if entry.delay_ms.is_none() {
-        return Err(MhqError::Cache(format!(
-            "entry #{} ({}) was timeout; pick a different index",
-            index, entry.node
-        )));
-    }
-
     client.put_proxy(&current_group, &entry.node)?;
     let after = client.get_proxy(&current_group)?;
     if after.now.as_deref() != Some(entry.node.as_str()) {
@@ -303,18 +206,6 @@ pub fn pick(client: &MihomoClient, cfg: &mut Config, index: usize, json: bool) -
     }
 
     output::print_pick(&cached, entry, json);
-    Ok(())
-}
-
-fn switch_region_with(
-    client: &MihomoClient,
-    cfg: &mut Config,
-    keywords: &[String],
-    json: bool,
-) -> Result<()> {
-    let group = cfg.resolve_default_group()?;
-    let result = proxy::switch_to_fastest(client, &group, keywords)?;
-    output::print_switch(&result, json);
     Ok(())
 }
 
@@ -434,44 +325,24 @@ fn kind_to_yaml(kind: &str, _pattern: &str) -> (String, Vec<String>) {
 /// Resolve a user-provided target string to a real mihomo group name (or DIRECT/REJECT).
 ///
 /// Order:
-/// 1. Exact match against built-in aliases (direct/reject/fishnet/media)
-/// 2. Exact match against user-defined `[rule_aliases]` in config.toml
-/// 3. DIRECT / REJECT (case-insensitive)
-/// 4. Substring match against actual group names (errors if multiple match)
-/// 5. Fallback: return as-is (user passed full group name with emoji)
+/// 1. Exact match against user-defined `[rule_aliases]` in config.toml
+/// 2. DIRECT / REJECT (case-insensitive)
+/// 3. Fallback: return as-is (user passed full group name with emoji)
 fn resolve_target(cfg: &Config, target: &str) -> Result<String> {
-    // 1. Built-in aliases
-    if let Some(g) = builtin_alias(target) {
-        return Ok(g);
-    }
-
-    // 2. User aliases
+    // 1. User aliases
     if let Some(g) = cfg.rule_aliases.get(target) {
         return Ok(g.clone());
     }
 
-    // 3. DIRECT / REJECT
+    // 2. DIRECT / REJECT
     let upper = target.to_ascii_uppercase();
     if upper == "DIRECT" || upper == "REJECT" {
         return Ok(upper);
     }
 
-    // 4. Already an exact emoji/Chinese group name? Just return as-is.
-    //    (We can't easily query mihomo here without a client, so we trust the caller.)
-    //    Note: `mhq rule add` runs without a client lookup for groups; if the
-    //    target doesn't exist in mihomo's config, mihomo will simply ignore the
-    //    rule — user can verify with `mhq rule list`.
+    // 3. Already a full group name (emoji/Chinese). Trust the caller.
+    //    If the target doesn't exist in mihomo's config, mihomo ignores the rule.
     Ok(target.to_string())
-}
-
-fn builtin_alias(s: &str) -> Option<String> {
-    match s.to_ascii_lowercase().as_str() {
-        "direct" => Some("🎯 全球直连".to_string()),
-        "reject" => Some("🛑 全球拦截".to_string()),
-        "fishnet" => Some("🐟 漏网之鱼".to_string()),
-        "media" => Some("🌍 国外媒体".to_string()),
-        _ => None,
-    }
 }
 
 // ============================================================================
@@ -483,7 +354,7 @@ pub fn sub(client: &MihomoClient, cfg: &mut Config, action: SubAction, json: boo
         SubAction::Add { name, url, interval } => {
             sub_add(client, cfg, &name, &url, interval, json)
         }
-        SubAction::List => sub_list(client, cfg, json),
+        SubAction::List { all } => sub_list(client, cfg, all, json),
         SubAction::Rm { name } => sub_rm(client, cfg, &name, json),
         SubAction::Update { name } => sub_update(client, name.as_deref(), json),
         SubAction::AdoptRules { name } => sub_adopt_rules(client, cfg, &name, json),
@@ -506,6 +377,7 @@ fn sub_add(
         interval_secs: interval,
     };
     overrides::add_proxy_provider(&path, &entry)?;
+
     if let Err(e) = client.reload_config(&path) {
         match overrides::restore_latest_backup(&path) {
             Ok(_) => {
@@ -526,9 +398,11 @@ fn sub_add(
     Ok(())
 }
 
-fn sub_list(client: &MihomoClient, cfg: &Config, json: bool) -> Result<()> {
-    let resp = client.list_providers()?;
-    // Cross-reference with config.yaml for URLs (mihomo API doesn't expose URL).
+fn sub_list(client: &MihomoClient, cfg: &Config, all: bool, json: bool) -> Result<()> {
+    let mut resp = client.list_providers()?;
+    if !all {
+        resp.providers.retain(|_, p| p.vehicle_type == "HTTP");
+    }
     let urls = read_provider_urls(cfg).unwrap_or_default();
     output::print_sub_list(&resp, &urls, json);
     Ok(())
@@ -677,125 +551,112 @@ fn parse_provider_url(text: &str, name: &str) -> Option<String> {
     None
 }
 
-// ============================================================================
-// init-config: reconstruct mihomo config.yaml into providers architecture
-// ============================================================================
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::ProxyInfo;
+    use std::collections::HashMap;
 
-const MINIMAL_CONFIG_TEMPLATE: &str = r#"# mhq-managed mihomo config (generated by `mhq init-config`)
-# Subscriptions: managed via `mhq sub add/list/rm/update/adopt-rules`
-# Custom rules:  managed via `mhq rule add/rm/list/reload`
-
-mixed-port: 7890
-allow-lan: false
-mode: rule
-log-level: info
-external-controller: 127.0.0.1:9090
-external-ui: ui
-
-dns:
-  enable: true
-  ipv6: false
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
-  nameserver:
-    - 223.5.5.5
-    - 119.29.29.29
-  fallback:
-    - https://1.1.1.1/dns-query
-    - https://8.8.8.8/dns-query
-
-proxy-providers: {}
-
-proxy-groups:
-  - name: 🔰 节点选择
-    type: select
-    use: []
-    proxies:
-      - 🎯 全球直连
-
-  - name: 🐟 漏网之鱼
-    type: select
-    use: []
-    proxies:
-      - 🔰 节点选择
-      - 🎯 全球直连
-
-  - name: 🎯 全球直连
-    type: select
-    proxies:
-      - DIRECT
-
-  - name: 🛑 全球拦截
-    type: select
-    proxies:
-      - REJECT
-      - DIRECT
-
-  - name: 🌍 国外媒体
-    type: select
-    use: []
-    proxies:
-      - 🔰 节点选择
-      - 🎯 全球直连
-
-rules:
-  - DOMAIN-SUFFIX,local,🎯 全球直连
-  - IP-CIDR,192.168.0.0/16,🎯 全球直连,no-resolve
-  - IP-CIDR,10.0.0.0/8,🎯 全球直连,no-resolve
-  - IP-CIDR,172.16.0.0/12,🎯 全球直连,no-resolve
-  - IP-CIDR,127.0.0.0/8,🎯 全球直连,no-resolve
-  - GEOIP,CN,🎯 全球直连
-  - MATCH,🐟 漏网之鱼
-"#;
-
-pub fn init_config(client: &MihomoClient, cfg: &Config, json: bool) -> Result<()> {
-    let path = overrides::require_config_path(cfg)?;
-
-    // 1. Snapshot current config.yaml (mhq's standard backup naming).
-    let backup = if path.exists() {
-        Some(overrides::snapshot_config(&path)?)
-    } else {
-        None
-    };
-
-    // 2. Atomic write minimal skeleton.
-    let tmp = path.with_extension("yaml.mhqtmp");
-    fs::write(&tmp, MINIMAL_CONFIG_TEMPLATE)?;
-    fs::rename(&tmp, &path)?;
-
-    // 3. Re-inject custom rules (if any). inject_into_config also backs up;
-    //    that's fine — it'll just be a redundant copy.
-    overrides::inject_into_config(&path)?;
-
-    // 4. Reload mihomo.
-    if let Err(e) = client.reload_config(&path) {
-        if let Some(b) = &backup {
-            // Restore from the snapshot we just took.
-            let _ = fs::copy(b, &path);
+    fn proxy(all: Option<Vec<&str>>) -> ProxyInfo {
+        ProxyInfo {
+            now: None,
+            all: all.map(|v| v.into_iter().map(String::from).collect()),
+            kind: String::new(),
         }
-        return Err(MhqError::Override(format!(
-            "mihomo reload failed after init-config ({}); config.yaml restored",
-            e
-        )));
     }
 
-    output::print_init_config_ok(&path, backup.as_deref(), json);
-    Ok(())
+    fn map(entries: &[(&str, ProxyInfo)]) -> HashMap<String, ProxyInfo> {
+        entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn single_layer_group() {
+        let proxies = map(&[
+            ("root", proxy(Some(vec!["SG-1", "HK-1", "SG-2"]))),
+            ("SG-1", proxy(None)),
+            ("HK-1", proxy(None)),
+            ("SG-2", proxy(None)),
+        ]);
+        let leaves = expand_to_leaves(&proxies, "root");
+        assert_eq!(leaves, vec!["SG-1", "HK-1", "SG-2"]);
+    }
+
+    #[test]
+    fn nested_two_levels() {
+        // root → [sub-A, sub-B]; sub-A → [SG-1, HK-1]; sub-B → [SG-2, SG-3]
+        let proxies = map(&[
+            ("root", proxy(Some(vec!["sub-A", "sub-B"]))),
+            ("sub-A", proxy(Some(vec!["SG-1", "HK-1"]))),
+            ("sub-B", proxy(Some(vec!["SG-2", "SG-3"]))),
+            ("SG-1", proxy(None)),
+            ("HK-1", proxy(None)),
+            ("SG-2", proxy(None)),
+            ("SG-3", proxy(None)),
+        ]);
+        let leaves = expand_to_leaves(&proxies, "root");
+        assert_eq!(leaves, vec!["SG-1", "HK-1", "SG-2", "SG-3"]);
+    }
+
+    #[test]
+    fn leaf_directly_in_root() {
+        // Mix of direct leaves and sub-groups in the root.
+        // DFS: DIRECT (leaf), sub-A (group → recurse → SG-1), SG-direct (leaf).
+        let proxies = map(&[
+            ("root", proxy(Some(vec!["DIRECT", "sub-A", "SG-direct"]))),
+            ("sub-A", proxy(Some(vec!["SG-1"]))),
+            ("SG-1", proxy(None)),
+            ("DIRECT", proxy(None)),
+            ("SG-direct", proxy(None)),
+        ]);
+        let leaves = expand_to_leaves(&proxies, "root");
+        assert_eq!(leaves, vec!["DIRECT", "SG-1", "SG-direct"]);
+    }
+
+    #[test]
+    fn cycle_between_groups() {
+        // sub-A and sub-B mutually reference each other; should not loop.
+        let proxies = map(&[
+            ("root", proxy(Some(vec!["sub-A"]))),
+            ("sub-A", proxy(Some(vec!["SG-1", "sub-B"]))),
+            ("sub-B", proxy(Some(vec!["SG-2", "sub-A"]))), // back-ref to sub-A
+            ("SG-1", proxy(None)),
+            ("SG-2", proxy(None)),
+        ]);
+        let leaves = expand_to_leaves(&proxies, "root");
+        assert_eq!(leaves, vec!["SG-1", "SG-2"]);
+    }
+
+    #[test]
+    fn empty_group() {
+        let proxies = map(&[("root", proxy(Some(vec![])))]);
+        // Root has empty all — treated as having no members.
+        let leaves = expand_to_leaves(&proxies, "root");
+        assert!(leaves.is_empty());
+    }
+
+    #[test]
+    fn unknown_root() {
+        let proxies = map(&[("other", proxy(None))]);
+        let leaves = expand_to_leaves(&proxies, "nonexistent");
+        assert!(leaves.is_empty());
+    }
+
+    #[test]
+    fn dedup_leaf_appearing_in_multiple_groups() {
+        // Same node name in two sub-groups; should appear only once.
+        let proxies = map(&[
+            ("root", proxy(Some(vec!["sub-A", "sub-B"]))),
+            ("sub-A", proxy(Some(vec!["SG-1", "SHARED"]))),
+            ("sub-B", proxy(Some(vec!["SHARED", "SG-2"]))),
+            ("SG-1", proxy(None)),
+            ("SG-2", proxy(None)),
+            ("SHARED", proxy(None)),
+        ]);
+        let leaves = expand_to_leaves(&proxies, "root");
+        assert_eq!(leaves, vec!["SG-1", "SHARED", "SG-2"]);
+    }
 }
 
-pub fn init() -> Result<()> {
-    let path = mhq_config_path()
-        .ok_or_else(|| MhqError::Config("could not determine config dir".into()))?;
-    if path.exists() {
-        return Err(MhqError::Config(format!(
-            "config already exists at {}",
-            path.display()
-        )));
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(&path, DEFAULT_TEMPLATE)?;
-    println!("created {}", path.display());
-    Ok(())
-}

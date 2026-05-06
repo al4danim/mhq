@@ -1,31 +1,13 @@
-use crate::api::{ProvidersResponse, ProxiesResponse, RulesResponse};
+use crate::api::{ProvidersResponse, RulesResponse};
 use crate::cache::{CachedEntry, CachedList, format_age};
 use crate::config::Config;
 use crate::error::MhqError;
 use crate::overrides::CustomRule;
-use crate::proxy::{DelayResult, SwitchResult};
 use crate::subscription::mask_url;
-use colored::Colorize;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
 
-pub fn setup(no_color: bool) {
-    if no_color {
-        colored::control::set_override(false);
-    }
-}
-
-fn color_delay(d: u32) -> colored::ColoredString {
-    let s = format!("{:>5} ms", d);
-    if d < 100 {
-        s.green()
-    } else if d < 300 {
-        s.yellow()
-    } else {
-        s.red()
-    }
-}
 
 #[derive(Serialize)]
 struct NowJson<'a> {
@@ -37,7 +19,7 @@ pub fn print_now(group: &str, node: &str, json: bool) {
     if json {
         println!("{}", serde_json::to_string(&NowJson { group, node }).unwrap());
     } else {
-        println!("{}: {}", group.dimmed(), node.green().bold());
+        println!("{}: {}", group, node);
     }
 }
 
@@ -50,123 +32,14 @@ pub fn print_ip(ip: &str, json: bool) {
     if json {
         println!("{}", serde_json::to_string(&IpJson { ip }).unwrap());
     } else {
-        println!("{}", ip.cyan().bold());
+        println!("{}", ip);
     }
 }
 
-#[derive(Serialize)]
-struct GroupJson<'a> {
-    name: &'a str,
-    kind: &'a str,
-    now: Option<&'a str>,
-    members: usize,
-}
-
-pub fn print_groups(resp: &ProxiesResponse, json: bool) {
-    let mut items: Vec<(&String, &str, Option<&str>, usize)> = resp
-        .proxies
-        .iter()
-        .filter(|(_, v)| matches!(v.kind.as_str(), "Selector" | "URLTest" | "Fallback"))
-        .map(|(k, v)| {
-            (
-                k,
-                v.kind.as_str(),
-                v.now.as_deref(),
-                v.all.as_ref().map(|a| a.len()).unwrap_or(0),
-            )
-        })
-        .collect();
-    items.sort_by_key(|(k, _, _, _)| k.as_str().to_string());
-
-    if json {
-        let out: Vec<_> = items
-            .iter()
-            .map(|(name, kind, now, members)| GroupJson {
-                name,
-                kind,
-                now: *now,
-                members: *members,
-            })
-            .collect();
-        println!("{}", serde_json::to_string(&out).unwrap());
-    } else {
-        for (name, kind, now, members) in items {
-            let now_str = now.unwrap_or("-");
-            println!(
-                "[{:>9}] {} ({} members) → {}",
-                kind.dimmed(),
-                name.bold(),
-                members,
-                now_str.green()
-            );
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct DelayJson<'a> {
-    node: &'a str,
-    delay_ms: Option<u32>,
-}
-
-pub fn print_test(results: &[DelayResult], top: usize, json: bool) {
-    let limited: Vec<&DelayResult> = results.iter().take(top).collect();
-    if json {
-        let out: Vec<_> = limited
-            .iter()
-            .map(|r| DelayJson {
-                node: &r.node,
-                delay_ms: r.delay,
-            })
-            .collect();
-        println!("{}", serde_json::to_string(&out).unwrap());
-    } else {
-        for r in limited {
-            match r.delay {
-                None => println!("  {}  {}", "TIMEOUT".red(), r.node.dimmed()),
-                Some(d) => println!("  {}  {}", color_delay(d), r.node),
-            }
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct SwitchJson<'a> {
-    group: &'a str,
-    node: &'a str,
-    delay_ms: u32,
-}
-
-pub fn print_switch(r: &SwitchResult, json: bool) {
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string(&SwitchJson {
-                group: &r.group,
-                node: &r.node,
-                delay_ms: r.delay_ms
-            })
-            .unwrap()
-        );
-    } else {
-        println!(
-            "{} {} ({})",
-            "→".cyan().bold(),
-            r.node.bold(),
-            color_delay(r.delay_ms)
-        );
-    }
-}
-
-/// Pad a delay value to a fixed-width colored cell. Width is consistent across
-/// success/timeout so the table aligns visually (ANSI codes are not counted by
-/// `{:>N}` so we do width inside the format string before coloring).
-fn format_delay_cell(d: Option<u32>) -> colored::ColoredString {
+fn format_delay_cell(d: Option<u32>) -> String {
     match d {
-        Some(d) if d < 100 => format!("{:>5}ms", d).green(),
-        Some(d) if d < 300 => format!("{:>5}ms", d).yellow(),
-        Some(d) => format!("{:>5}ms", d).red(),
-        None => "    ---".dimmed(),
+        Some(d) => format!("{:>5}ms", d),
+        None => "    ---".to_string(),
     }
 }
 
@@ -182,8 +55,8 @@ pub fn print_list(cached: &CachedList, json: bool) {
     };
     eprintln!(
         "{}: {} ({} entries{})",
-        "group".dimmed(),
-        cached.group.bold(),
+        "group",
+        cached.group,
         cached.results.len(),
         header_filter
     );
@@ -225,11 +98,11 @@ pub fn print_pick(cached: &CachedList, entry: &CachedEntry, json: bool) {
         let delay_str = format_delay_cell(entry.delay_ms);
         eprintln!(
             "{} {} {}  ({}, from {})",
-            "→".cyan().bold(),
-            format!("#{}", entry.index).dimmed(),
-            entry.node.bold(),
+            "→",
+            format!("#{}", entry.index),
+            entry.node,
             delay_str,
-            age.dimmed()
+            age
         );
     }
 }
@@ -271,12 +144,12 @@ pub fn print_rules(resp: &RulesResponse, limit: usize, target_filter: Option<&st
     }
 
     if filtered.is_empty() {
-        eprintln!("{}", "no rules match".dimmed());
+        eprintln!("{}", "no rules match");
         return;
     }
     eprintln!(
         "{}: {} rules{}",
-        "showing".dimmed(),
+        "showing",
         filtered.len(),
         target_filter
             .map(|t| format!(" (target ~ {})", t))
@@ -285,9 +158,9 @@ pub fn print_rules(resp: &RulesResponse, limit: usize, target_filter: Option<&st
     for r in filtered {
         println!(
             "  {:<14} {:<40}  → {}",
-            r.kind.cyan(),
+            r.kind,
             truncate(&r.payload, 40),
-            r.proxy.bold()
+            r.proxy
         );
     }
 }
@@ -325,12 +198,12 @@ pub fn print_rule_added(rule: &CustomRule, json: bool) {
     } else {
         eprintln!(
             "{} {} {} → {}",
-            "+".green().bold(),
-            rule.kind.cyan(),
+            "+",
+            rule.kind,
             rule.payload,
-            rule.target.bold()
+            rule.target
         );
-        eprintln!("  {} run `mhq rule reload` to apply", "→".dimmed());
+        eprintln!("  {} run `mhq rule reload` to apply", "→");
     }
 }
 
@@ -355,11 +228,11 @@ pub fn print_rule_removed(pattern: &str, count: usize, json: bool) {
     } else {
         eprintln!(
             "{} removed {} rule(s) matching {}",
-            "-".red().bold(),
+            "-",
             count,
-            pattern.bold()
+            pattern
         );
-        eprintln!("  {} run `mhq rule reload` to apply", "→".dimmed());
+        eprintln!("  {} run `mhq rule reload` to apply", "→");
     }
 }
 
@@ -382,8 +255,8 @@ pub fn print_rule_reload_ok(path: &Path, json: bool) {
     } else {
         eprintln!(
             "{} mihomo config reloaded ({})",
-            "✓".green().bold(),
-            path.display().to_string().dimmed()
+            "✓",
+            path.display()
         );
     }
 }
@@ -407,8 +280,8 @@ pub fn print_rule_snapshot_ok(backup: &Path, json: bool) {
     } else {
         eprintln!(
             "{} backed up to {}",
-            "✓".green().bold(),
-            backup.display().to_string().dimmed()
+            "✓",
+            backup.display()
         );
     }
 }
@@ -440,10 +313,10 @@ pub fn print_sub_added(name: &str, url: &str, interval: u64, json: bool) {
     } else {
         eprintln!(
             "{} provider {} added ({}, refresh every {}s)",
-            "+".green().bold(),
-            name.bold(),
-            mask_url(url).dimmed(),
-            interval
+            "+",
+            name,
+            mask_url(url),
+            interval,
         );
     }
 }
@@ -459,7 +332,7 @@ pub fn print_sub_removed(name: &str, json: bool) {
             .unwrap()
         );
     } else {
-        eprintln!("{} provider {} removed", "-".red().bold(), name.bold());
+        eprintln!("{} provider {} removed", "-", name);
     }
 }
 
@@ -474,13 +347,13 @@ pub fn print_sub_updated(names: &[String], json: bool) {
             .unwrap()
         );
     } else if names.is_empty() {
-        eprintln!("{}", "no HTTP providers to refresh".dimmed());
+        eprintln!("{}", "no HTTP providers to refresh");
     } else {
         eprintln!(
             "{} refreshed {} provider(s): {}",
-            "↻".cyan().bold(),
+            "↻",
             names.len(),
-            names.join(", ").bold()
+            names.join(", ")
         );
     }
 }
@@ -498,8 +371,8 @@ pub fn print_sub_adopted(name: &str, json: bool) {
     } else {
         eprintln!(
             "{} adopted rules from provider {}",
-            "✓".green().bold(),
-            name.bold()
+            "✓",
+            name
         );
     }
 }
@@ -541,17 +414,17 @@ pub fn print_sub_list(
     }
 
     if items.is_empty() {
-        eprintln!("{}", "no providers configured".dimmed());
+        eprintln!("{}", "no providers configured");
         return;
     }
 
     eprintln!(
         "  {:<14} {:<8} {:>5}  {:<24}  {}",
-        "name".dimmed(),
-        "type".dimmed(),
-        "nodes".dimmed(),
-        "updated".dimmed(),
-        "url".dimmed()
+        "name",
+        "type",
+        "nodes",
+        "updated",
+        "url"
     );
     for p in items {
         let updated = p.updated_at.as_deref().unwrap_or("-");
@@ -566,11 +439,11 @@ pub fn print_sub_list(
         };
         println!(
             "  {:<14} {:<8} {:>5}  {:<24}  {}",
-            p.name.bold(),
-            p.vehicle_type.cyan(),
+            p.name,
+            p.vehicle_type,
             p.proxies.len(),
-            updated_disp.dimmed(),
-            url_short.dimmed()
+            updated_disp,
+            url_short
         );
     }
 }
@@ -594,39 +467,19 @@ pub fn print_sub_status(cfg: &Config, providers: Option<&ProvidersResponse>, jso
             .unwrap()
         );
     } else {
-        println!("{}: {}", "providers".dimmed(), total_providers.to_string().bold());
-        println!("{}: {}", "  HTTP-pulled".dimmed(), provider_count);
+        println!("{}: {}", "providers", total_providers);
+        println!("{}: {}", "  HTTP-pulled", provider_count);
         if let Some(name) = &cfg.subscription.last_adopted {
-            println!("{}: {}", "rules adopted from".dimmed(), name.bold());
+            println!("{}: {}", "rules adopted from", name);
         } else {
-            println!("{}: {}", "rules adopted from".dimmed(), "(none)".dimmed());
+            println!("{}: {}", "rules adopted from", "(none)");
         }
         if let Some(t) = &cfg.subscription.last_update {
-            println!("{}: {}", "last update".dimmed(), t);
+            println!("{}: {}", "last update", t);
         }
-    }
-}
-
-pub fn print_init_config_ok(path: &Path, backup: Option<&Path>, json: bool) {
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "action": "init-config",
-                "config_path": path.display().to_string(),
-                "backup_path": backup.map(|p| p.display().to_string()),
-            }))
-            .unwrap()
-        );
-    } else {
-        eprintln!("{} config.yaml replaced with providers skeleton", "✓".green().bold());
-        if let Some(b) = backup {
-            eprintln!("  {} backup at {}", "→".dimmed(), b.display().to_string().dimmed());
-        }
-        eprintln!("  {} run {} to add subscriptions", "→".dimmed(), "mhq sub add <name> <url>".bold());
     }
 }
 
 pub fn print_error(err: &MhqError) {
-    eprintln!("{}: {}", "error".red().bold(), err);
+    eprintln!("{}: {}", "error", err);
 }

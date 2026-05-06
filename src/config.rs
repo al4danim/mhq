@@ -251,28 +251,6 @@ pub fn find_mihomo_config() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-pub const DEFAULT_TEMPLATE: &str = r#"# mhq config — https://github.com/al4danim/mhq
-
-# mihomo external-controller URL (default: http://127.0.0.1:9090)
-# api = "http://127.0.0.1:9091"
-
-# mihomo API secret (omit if you didn't set one)
-# secret = "your-secret"
-
-# Proxy-group to switch within. If unset, mhq parses your mihomo config.yaml
-# for the last `MATCH,<group>` rule and uses that.
-# default_group = "Proxy"
-
-# Path to your mihomo config.yaml (only needed if mhq can't auto-locate it).
-# mihomo_config_path = "/opt/homebrew/etc/mihomo/config.yaml"
-
-# Custom region mappings, for airports using English/emoji node names.
-# Built-in: sg=["新加坡"], hk=["香港"], us=["美国","美利坚"], etc.
-# [regions]
-# sg = ["Singapore", "🇸🇬", "新加坡"]
-# us = ["United States", "USA", "美国"]
-"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;

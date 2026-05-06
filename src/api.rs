@@ -14,15 +14,18 @@ pub struct MihomoClient {
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct ProxyInfo {
-    #[serde(rename = "type")]
-    pub kind: String,
     pub now: Option<String>,
     pub all: Option<Vec<String>>,
+    // Deserialized for completeness; group detection uses `all` instead of
+    // enumerating type strings, so this field is currently unused.
+    #[allow(dead_code)]
+    #[serde(rename = "type", default)]
+    pub kind: String,
 }
 
 #[derive(Deserialize, Debug)]
-pub struct ProxiesResponse {
-    pub proxies: HashMap<String, ProxyInfo>,
+struct ProxiesResponse {
+    proxies: HashMap<String, ProxyInfo>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -104,13 +107,16 @@ impl MihomoClient {
         req
     }
 
-    pub fn get_proxies(&self) -> Result<ProxiesResponse> {
-        Ok(self.request("GET", "/proxies").call()?.into_json()?)
-    }
-
     pub fn get_proxy(&self, name: &str) -> Result<ProxyInfo> {
         let path = format!("/proxies/{}", pct_encode(name));
         Ok(self.request("GET", &path).call()?.into_json()?)
+    }
+
+    /// Fetch the full proxy map from mihomo in one request.
+    /// Returns every proxy and group keyed by name.
+    pub fn list_all_proxies(&self) -> Result<HashMap<String, ProxyInfo>> {
+        let resp: ProxiesResponse = self.request("GET", "/proxies").call()?.into_json()?;
+        Ok(resp.proxies)
     }
 
     pub fn put_proxy(&self, group: &str, node: &str) -> Result<()> {
@@ -173,11 +179,17 @@ impl MihomoClient {
 
     /// Tell mihomo to reload config from disk. `path` is the absolute path to
     /// the mihomo config.yaml. Mihomo will re-read and re-parse it.
+    ///
+    /// NOTE: reload is synchronous server-side — when the new config introduces
+    /// HTTP proxy-providers, mihomo fetches each provider's URL before returning.
+    /// This can take 30s+ on slow airports. Override the per-request timeout.
     pub fn reload_config(&self, path: &Path) -> Result<()> {
         let body = serde_json::json!({
             "path": path.to_string_lossy().to_string(),
         });
-        self.request("PUT", "/configs?force=true").send_json(body)?;
+        self.request("PUT", "/configs?force=true")
+            .timeout(Duration::from_secs(120))
+            .send_json(body)?;
         Ok(())
     }
 

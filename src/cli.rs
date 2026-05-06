@@ -4,33 +4,49 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "mhq",
     version,
+    disable_help_flag = true,
     about = "Shell-friendly mihomo CLI: one-line region switching",
-    long_about = "mhq lets you switch mihomo nodes from a shell with one command:\n\
-                  \n  mhq sg          switch to fastest Singapore node\
-                  \n  mhq now         show current node\
-                  \n  mhq ip          show outbound IP\
-                  \n\nNon-interactive, scriptable, single binary."
+    long_about = "mhq is a shell-friendly wrapper around mihomo's external-controller API.\n\
+                  \n\
+                  The core workflow is `mhq region <abbr>` (alias: `mhq rg <abbr>`)\n\
+                  to list candidates in a region, optionally `--test` to measure\n\
+                  latency, then `mhq region <abbr> <N>` to switch to candidate #N.",
+    after_help = "EXAMPLES:\n\
+        \x20 mhq                                show current node + outbound IP\n\
+        \x20 mhq region sg                      list SG candidates (no latency)\n\
+        \x20 mhq rg sg                          same as above (rg = region alias)\n\
+        \x20 mhq region sg --test               list + measure latency, sorted\n\
+        \x20 mhq region sg --filter 万兆        list, filtered by node-name substring\n\
+        \x20 mhq region sg 2                    switch to candidate #2 from last list\n\
+        \n\
+        REGION SHORTCUTS:\n\
+        \x20 sg hk jp us tw kr de uk au ru fr nl ca tr in vn th my ph mo\n\
+        \x20 (custom mappings via [regions] in ~/.config/mhq/config.toml)\n\
+        \n\
+        SEE ALSO:\n\
+        \x20 mhq rule --help    manage custom rules (survive subscription refresh)\n\
+        \x20 mhq sub --help     manage proxy subscriptions"
 )]
 pub struct Cli {
     /// mihomo external-controller URL (e.g. http://127.0.0.1:9090)
-    #[arg(long, global = true, env = "MHQ_API")]
+    #[arg(long, global = true, env = "MHQ_API", hide_env = true)]
     pub api: Option<String>,
 
     /// mihomo API secret
-    #[arg(long, global = true, env = "MHQ_SECRET")]
+    #[arg(long, global = true, env = "MHQ_SECRET", hide_env = true)]
     pub secret: Option<String>,
 
     /// proxy-group to switch within (auto-detected from MATCH rule by default)
-    #[arg(long, short = 'g', global = true, env = "MHQ_GROUP")]
+    #[arg(long, short = 'g', global = true, env = "MHQ_GROUP", hide_env = true)]
     pub group: Option<String>,
 
     /// JSON output mode
     #[arg(long, global = true)]
     pub json: bool,
 
-    /// disable color output
-    #[arg(long, global = true)]
-    pub no_color: bool,
+    /// Print help
+    #[arg(short = 'h', long = "help", global = true, action = clap::ArgAction::HelpShort)]
+    help: Option<bool>,
 
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -38,48 +54,27 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Show current node of the default group
-    Now,
-
-    /// Show outbound IP via mihomo proxy
-    Ip,
-
-    /// List all proxy-groups and their current node
-    Groups,
-
-    /// Test all nodes in the default group, sorted by latency
+    /// List nodes in a region (and optionally measure latency / pick one)
     ///
-    /// Result is cached so `mhq pick N` can switch to entry N afterwards.
-    Test {
-        /// Show only the top N fastest nodes
-        #[arg(long, default_value_t = 10)]
-        top: usize,
-
-        /// Filter nodes by substring (e.g. --filter 万兆)
-        #[arg(long)]
-        filter: Option<String>,
-    },
-
-    /// Switch to a specific node by exact name
-    Switch {
-        /// Exact node name (use mhq groups to inspect)
-        node: String,
-    },
-
-    /// Switch to the fastest node matching a Chinese region keyword
-    ///
-    /// Example: mhq region 新加坡
+    /// `mhq region sg` lists Singapore candidates without testing.
+    /// `mhq region sg --test` measures latency and sorts ascending.
+    /// `mhq region sg 2` switches to candidate #2 from the last list cache.
+    #[command(alias = "rg")]
     Region {
-        /// Chinese region keyword (新加坡, 香港, 美国, ...)
-        keyword: String,
-    },
+        /// Region abbreviation: sg / hk / jp / us / tw / kr / ...
+        abbr: String,
 
-    /// Switch to the Nth entry from the last `--list` or `mhq test` result
-    ///
-    /// Cache is overwritten on every list/test. Run `mhq <region> --list` first.
-    Pick {
-        /// 1-based index from the cached list
-        index: usize,
+        /// Switch to candidate #N from the last list (1-based)
+        #[arg(conflicts_with_all = ["test", "filter"])]
+        index: Option<usize>,
+
+        /// Measure latency and sort by it
+        #[arg(long)]
+        test: bool,
+
+        /// Filter by node-name substring (e.g. --filter 万兆)
+        #[arg(long, short = 'f')]
+        filter: Option<String>,
     },
 
     /// Manage custom rules that survive subscription refresh
@@ -93,23 +88,6 @@ pub enum Command {
         #[command(subcommand)]
         action: SubAction,
     },
-
-    /// Generate a config template at ~/.config/mhq/config.toml
-    Init,
-
-    /// Reconstruct mihomo config.yaml into providers architecture (DESTRUCTIVE)
-    ///
-    /// Backs up original config.yaml, then writes a minimal skeleton with empty
-    /// proxy-providers. After running this, all inline nodes are gone — you must
-    /// run `mhq sub add <name> <url>` to restore connectivity.
-    InitConfig,
-
-    /// Two-letter region shortcuts (sg, hk, jp, us, tw, kr, de, uk, ...)
-    ///
-    /// `mhq sg` is equivalent to `mhq region 新加坡` for built-in codes.
-    /// See README for the full list of built-in codes.
-    #[command(external_subcommand)]
-    External(Vec<String>),
 }
 
 #[derive(Subcommand, Debug)]
@@ -126,7 +104,7 @@ pub enum RuleAction {
 
     /// Add a custom rule (writes to custom-rules.yaml; run `mhq rule reload` to apply)
     ///
-    /// Built-in target aliases: direct / reject / fishnet / media.
+    /// Target: DIRECT / REJECT (case-insensitive), or a full group name.
     /// Custom aliases via [rule_aliases] in ~/.config/mhq/config.toml.
     Add {
         /// Pattern (e.g. chatgpt.com / 8.8.8.0/24 / Thunder)
@@ -164,8 +142,12 @@ pub enum SubAction {
         interval: u64,
     },
 
-    /// List all proxy-providers and their state
-    List,
+    /// List proxy-provider subscriptions
+    List {
+        /// Show all providers including mihomo's internal Compatible groups
+        #[arg(long)]
+        all: bool,
+    },
 
     /// Remove a proxy-provider
     Rm {
